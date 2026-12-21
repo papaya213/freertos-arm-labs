@@ -7,6 +7,70 @@
 #include "rpi-Irq.h"
 #include "semphr.h"
 
+#define TRACE_CAPACITY 128U
+
+#define SYSTEM_TIMER_CLO \
+    (*(volatile uint32_t *)0x3F003004U)
+
+typedef struct {
+    uint32_t timestamp_us;
+    uint32_t task_id;
+} TraceEvent;
+
+static TraceEvent trace_buffer[TRACE_CAPACITY];
+
+static volatile unsigned int trace_count = 0;
+
+void vSchedTraceIn(unsigned int task_id)
+{
+    unsigned int index = trace_count;
+
+    /* Stop recording when the buffer is full. */
+    if (index >= TRACE_CAPACITY)
+        return;
+
+    /* Ignore repeated selection of the same task. */
+    if (index > 0 &&
+        trace_buffer[index - 1].task_id == task_id)
+        return;
+
+    trace_buffer[index].timestamp_us = SYSTEM_TIMER_CLO;
+    trace_buffer[index].task_id = task_id;
+
+    /* Publish the event after writing its contents. */
+    __asm__ volatile("" ::: "memory");
+
+    trace_count = index + 1;
+}
+
+static void TraceDump(void)
+{
+    static int dumped = 0;
+
+    if (dumped || trace_count < TRACE_CAPACITY)
+        return;
+
+    __asm__ volatile("" ::: "memory");
+
+    GotoXY(0, 24);
+
+    printf("Scheduler Trace: %u events\n", trace_count);
+
+    uint32_t base = trace_buffer[0].timestamp_us;
+
+    for (unsigned int i = 1; i < 17; i++) {
+
+        uint32_t elapsed =
+            trace_buffer[i].timestamp_us - base;
+
+        printf("%u us: Task %u -> Task %u\n",
+               (unsigned int)elapsed,
+               (unsigned int)trace_buffer[i - 1].task_id,
+               (unsigned int)trace_buffer[i].task_id);
+    }
+
+    dumped = 1;
+}
 
 void DoProgress(char label[], int step, int total, int x, int y, COLORREF col)
 {
@@ -118,7 +182,7 @@ void task4 (void *pParam) {
 			printf(&buf[0]);
 			printf("\n");
 
-
+			TraceDump();
 			/* We have finished accessing the shared resource.  Release the
 			semaphore. */
 			xSemaphoreGive(barSemaphore);

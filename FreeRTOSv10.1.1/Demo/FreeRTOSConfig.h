@@ -109,5 +109,12 @@ NVIC value of 255. */
 
 #define PTLS_TLS_INDEX 0  /* ti.posix.freertos.PTLS */
 
+#ifndef __ASSEMBLER__
+
+extern void vSchedTraceIn(unsigned int task_id);
+
+#define traceTASK_SWITCHED_IN() \
+    vSchedTraceIn((unsigned int)pxCurrentTCB->uxTCBNumber)
+#endif
 #endif /* FREERTOS_CONFIG_H */
 
