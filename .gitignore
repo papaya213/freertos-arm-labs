@@ -1,0 +1,4 @@
+.git/
+.claude/
+*.bak
+build/
