@@ -231,28 +231,32 @@ void vPortEndScheduler( void )
 }
 /*-----------------------------------------------------------*/
 
-/*
- *	This is the TICK interrupt service routine, note. no SAVE/RESTORE_CONTEXT here
- *	as thats done in the bottom-half of the ISR.
- *
- *	See bt_interrupts.c in the RaspberryPi Drivers folder.
- */
-void vTickISR (uint8_t coreNum, void *pParam )
+/* Core 0 shares one IRQ callback. Preserve the original tick scheduling policy. */
+extern BaseType_t labButtonIRQ(void);
+
+static void labDispatchIRQ(uint8_t coreNum, void *pParam)
 {
-	(void)coreNum;
-	(void)pParam;
-	xTaskIncrementTick();
-
-	#if configUSE_PREEMPTION == 1
-	vTaskSwitchContext();
-	#endif
-
+    (void)coreNum;
+    (void)pParam;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t timer = *(volatile uint32_t *)(uintptr_t)
+        (RPi_IO_Base_Addr + 0xb200u) & 1u; /* IRQ basic pending bit 0 */
+    if (timer) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        ClearTimerIrq();
+        __asm__ volatile("dsb sy" ::: "memory");
+        (void)xTaskIncrementTick();
+    }
+    BaseType_t wake = labButtonIRQ();
+    if (timer || wake != pdFALSE)
+        vTaskSwitchContext();
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void prvSetupTimerInterrupt( void )
 {
 	DisableInterrupts();											// Make sure interrupts are off while we do irq registration
-	irqRegisterHandler(0, &vTickISR, &ClearTimerIrq, NULL);			// Register the handler 
+	irqRegisterHandler(0, labDispatchIRQ, NULL, NULL);
 	TimerIrqSetup((1000000/configTICK_RATE_HZ));					// Peripheral clock is 1Mhz so divid by frequency we want
 	EnableInterrupts();												// Enable interrupts
 }

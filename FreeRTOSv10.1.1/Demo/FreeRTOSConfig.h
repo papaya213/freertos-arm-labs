@@ -47,7 +47,8 @@
 #define configTICK_RATE_HZ						( ( portTickType ) 1000 )
 #define configCPU_CLOCK_HZ						( ( unsigned long ) 250000000 )
 #define configPERIPHERAL_CLOCK_HZ				( 40000000UL )
-#define configMAX_PRIORITIES					( 5 )
+#define configMAX_PRIORITIES ( 6 )
+#define configUSE_TASK_NOTIFICATIONS 1
 #define configMINIMAL_STACK_SIZE				( 512 )
 #define configISR_STACK_SIZE					( 512 )
 #define configTOTAL_HEAP_SIZE					( ( size_t ) ( 128 * 1024 ) )
