@@ -91,6 +91,7 @@ to exclude the API function. */
 #define INCLUDE_vTaskDelay						1
 #define INCLUDE_uxTaskGetStackHighWaterMark		1
 #define INCLUDE_eTaskGetState					1
+#define INCLUDE_xTaskGetIdleTaskHandle          1
 #define INCLUDE_xTaskGetSchedulerState          1
 
 
@@ -112,10 +113,10 @@ NVIC value of 255. */
 
 #ifndef __ASSEMBLER__
 
-extern void vSchedTraceIn(unsigned int task_id);
+extern void vSchedTraceIn(unsigned int task_id, const void *task_handle);
 
 #define traceTASK_SWITCHED_IN() \
-    vSchedTraceIn((unsigned int)pxCurrentTCB->uxTCBNumber)
+    vSchedTraceIn((unsigned int)pxCurrentTCB->uxTCBNumber, (const void *)pxCurrentTCB)
 #endif
 #endif /* FREERTOS_CONFIG_H */
 

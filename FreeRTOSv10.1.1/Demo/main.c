@@ -5,11 +5,8 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "rpi-Irq.h"
-#include "semphr.h"
 
 #define TRACE_CAPACITY 128U
-#define LATENCY_DISPLAY_ROW 24U
-#define TRACE_DISPLAY_ROW 31U
 
 #define SYSTEM_TIMER_CLO \
     (*(volatile uint32_t *)0x3F003004U)
@@ -27,9 +24,61 @@ static volatile unsigned int trace_count = 0;
  */
 static volatile uint32_t currentTraceTaskId = 0; /* zero = not yet known */
 
-void vSchedTraceIn(unsigned int task_id)
+/* Approximate CPU load from scheduled non-IDLE time on core 0.
+ * No extra timer reads on switches that do not cross the IDLE boundary.
+ * IRQ time is attributed to the interrupted task, not separately measured.
+ * All timestamps/accumulators are modular 32-bit microseconds.
+ */
+static TaskHandle_t volatile idleHandle;
+static volatile bool idleActive;
+static volatile uint32_t idleStarted, idleTotal;
+static uint32_t cpuWindowStart, idleWindowStart;
+
+static void accountIdleSwitch(const void *nextTask)
+{
+    TaskHandle_t idle = idleHandle;
+    if (!idle) return;
+    bool nextIdle = nextTask == idle;
+    if (nextIdle == idleActive) return;
+    uint32_t now = SYSTEM_TIMER_CLO;
+    if (idleActive) idleTotal += now - idleStarted;
+    else idleStarted = now;
+    idleActive = nextIdle;
+}
+
+/* Called once, in TIMER after the scheduler has created IDLE. */
+static void initCpuAccounting(void)
+{
+    TaskHandle_t handle = xTaskGetIdleTaskHandle();
+    taskENTER_CRITICAL();
+    cpuWindowStart = SYSTEM_TIMER_CLO;
+    idleWindowStart = idleTotal = 0;
+    idleActive = false; /* TIMER is executing now, not IDLE. */
+    idleHandle = handle;
+    taskEXIT_CRITICAL();
+}
+
+static unsigned readCpuUsage(void)
+{
+    taskENTER_CRITICAL();
+    uint32_t now = SYSTEM_TIMER_CLO;
+    uint32_t totalIdle = idleTotal;
+    if (idleActive) totalIdle += now - idleStarted;
+    uint32_t elapsed = now - cpuWindowStart;
+    uint32_t idle = totalIdle - idleWindowStart;
+    cpuWindowStart = now;
+    idleWindowStart = totalIdle;
+    taskEXIT_CRITICAL();
+
+    /* Invalid/initial window is not a percentage; PC displays N/A. */
+    if (!elapsed || idle > elapsed || !idleHandle) return UINT32_MAX;
+    return (unsigned)(((uint64_t)(elapsed - idle) * 100u + elapsed / 2u) / elapsed);
+}
+
+void vSchedTraceIn(unsigned int task_id, const void *task_handle)
 {
     currentTraceTaskId = task_id;
+    accountIdleSwitch(task_handle);
     unsigned int index = trace_count;
 
     /* Stop recording when the buffer is full. */
@@ -50,119 +99,46 @@ void vSchedTraceIn(unsigned int task_id)
     trace_count = index + 1;
 }
 
-static void TraceDump(void)
+/* Headless workloads: keep task periods and the original step counters.
+ * Drawing is removed. Optional synthetic work is a wall-time busy loop
+ * with IRQs enabled (zero by default). It does not emulate framebuffer I/O.
+ */
+#ifndef LAB_HARE_WORK_US
+#define LAB_HARE_WORK_US 0u
+#endif
+#ifndef LAB_TURTLE_WORK_US
+#define LAB_TURTLE_WORK_US 0u
+#endif
+
+static volatile unsigned harePercent, turtlePercent;
+
+static void progressWork(volatile unsigned *percent, unsigned delay,
+                         uint32_t workUs)
 {
-    static int dumped = 0;
-
-    if (dumped || trace_count < TRACE_CAPACITY)
-        return;
-
-    __asm__ volatile("" ::: "memory");
-
-    /* Keep the old boot trace, using only rows below the latency panel. */
-    unsigned rows = GetConsole_Height() / BitFontHt;
-    if (rows <= TRACE_DISPLAY_ROW) {
-        dumped = 1;
-        return;
+    int step = 0, dir = 1;
+    for (;;) {
+        step += dir;
+        if (step == 0 || step == 1000) dir = -dir;
+        *percent = (unsigned)step / 10u;
+        if (workUs) {
+            uint32_t start = SYSTEM_TIMER_CLO;
+            while ((uint32_t)(SYSTEM_TIMER_CLO - start) < workUs) {}
+        }
+        vTaskDelay(pdMS_TO_TICKS(delay));
     }
-    GotoXY(0, TRACE_DISPLAY_ROW);
-
-    printf("Scheduler Trace: %u events\n", trace_count);
-
-    uint32_t base = trace_buffer[0].timestamp_us;
-
-    for (unsigned int i = 1; i < 17 && TRACE_DISPLAY_ROW + i < rows; i++) {
-
-        uint32_t elapsed =
-            trace_buffer[i].timestamp_us - base;
-
-        printf("%u us: Task %u -> Task %u\n",
-               (unsigned int)elapsed,
-               (unsigned int)trace_buffer[i - 1].task_id,
-               (unsigned int)trace_buffer[i].task_id);
-    }
-
-    dumped = 1;
 }
 
-void DoProgress(char label[], int step, int total, int x, int y, COLORREF col)
+void task1(void *arg)
 {
-	//progress width
-	const int pwidth = 72;
-	int len = strlen(label);
-
-	//minus label len
-	int width = (pwidth - len)*BitFontWth;
-	int pos = (step * width) / total;
-
-	int percent = (step * 100) / total;
-
-	GotoXY(x, y);
-	printf("%s[", label);
-
-	//fill progress bar with =
-	//COLORREF orgPen = SetDCPenColor(0, col);
-	COLORREF orgBrush = SetDCBrushColor(0, col);
-	Rectangle(0, (len + 1)*BitFontWth, y*BitFontHt + 2, pos + (len + 1)*BitFontWth, (y + 1)*BitFontHt - 4);
-
-	//SetDCPenColor(0, 0);
-	SetDCBrushColor(0, 0);
-	Rectangle(0, pos+(len + 1)*BitFontWth, y*BitFontHt + 2, (pwidth + 1)*BitFontWth, (y + 1)*BitFontHt - 4);
-
-	//SetDCPenColor(0, orgPen);
-	SetDCBrushColor(0, orgBrush);
-
-	GotoXY(pwidth + 1, y);
-	printf("] %3i%%\n", percent);
+    (void)arg;
+    progressWork(&harePercent, 10, LAB_HARE_WORK_US);
 }
 
-
-static xSemaphoreHandle barSemaphore = { 0 };
-
-void task1(void *pParam) {
-	COLORREF col = 0xFFFF0000;
-	int total = 1000;
-	int step = 0;
-	int dir = 1;
-	while (1) {
-		step += dir;
-		if ((step == total) || (step == 0)) dir = -dir;
-
-		if (xSemaphoreTake(barSemaphore, 40) == pdTRUE)
-		{
-
-			DoProgress("HARE  ", step, total, 0, 10, col);
-
-			/* We have finished accessing the shared resource.  Release the
-			semaphore. */
-			xSemaphoreGive(barSemaphore);
-		}
-		vTaskDelay(10);
-	}
+void task2(void *arg)
+{
+    (void)arg;
+    progressWork(&turtlePercent, 35, LAB_TURTLE_WORK_US);
 }
-
-void task2(void *pParam) {
-	COLORREF col = 0xFF0000FF;
-	int total = 1000;
-	int step = 0;
-	int dir = 1;
-	while (1) {
-		step += dir;
-		if ((step == total) || (step == 0)) dir = -dir;
-		if (xSemaphoreTake(barSemaphore, 40) == pdTRUE)
-		{
-
-			DoProgress("TURTLE", step, total, 0, 12, col);
-
-			/* We have finished accessing the shared resource.  Release the
-			semaphore. */
-			xSemaphoreGive(barSemaphore);
-		}
-		vTaskDelay(35);
-
-	}
-}
-
 
 /* Lab 3: BCM2836, core 0, GPIO17/27 active low. */
 #define LAB_REG(offset) (*(volatile uint32_t *)(uintptr_t)(RPi_IO_Base_Addr + (offset)))
@@ -307,247 +283,255 @@ static void buttonTask(void *arg)
     }
 }
 
-/* Copy a consistent window without masking IRQs for the whole buffer.
- * Only TIMER reads; each button has its own single writer. A changed
- * generation means that a writer preempted the copy, so retry or skip.
+/* Pi 2B V1.1: PL011, GPIO14 (TX) / GPIO15 (RX), 115200 8N1.
+ * No UART interrupts or DMA: pump the hardware FIFO from LOG at priority 0.
  */
-static bool snapshotLatency(const Button *b, LatencySample *out,
-                            unsigned *count, uint32_t *generation)
+#define LAB_UART_BAUD 115200u
+#define UART_DR   LAB_REG(0x201000)
+#define UART_FR   LAB_REG(0x201018)
+#define UART_LCRH LAB_REG(0x20102c)
+#define UART_CR   LAB_REG(0x201030)
+#define UART_IMSC LAB_REG(0x201038)
+#define UART_ICR  LAB_REG(0x201044)
+#define UART_DMACR LAB_REG(0x201048)
+#define UART_TXFF (1u << 5)
+#define UART_RXFE (1u << 4)
+#define LOG_PERIOD_TICKS pdMS_TO_TICKS(250)
+#define STATUS_PERIOD_TICKS pdMS_TO_TICKS(2000)
+#define SAMPLE_BUDGET 16u
+
+static bool uartInit(void)
 {
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        taskENTER_CRITICAL();
-        uint32_t before = b->runs;
-        unsigned n = b->sampleCount;
-        unsigned next = b->sampleNext;
-        taskEXIT_CRITICAL();
-
-        unsigned oldest = (next + LATENCY_WINDOW - n) % LATENCY_WINDOW;
-        for (unsigned j = 0; j < n; ++j) {
-            unsigned k = (oldest + j) % LATENCY_WINDOW;
-            out[j].us = b->samples[k].us;
-            out[j].irqTaskId = b->samples[k].irqTaskId;
-        }
-
-        taskENTER_CRITICAL();
-        bool consistent = (before == b->runs);
-        taskEXIT_CRITICAL();
-        if (consistent) {
-            *count = n;
-            *generation = before;
-            return true;
-        }
-    }
-    return false;
+    if (!pl011_uart_init(LAB_UART_BAUD)) return false;
+    /* The BSP disables FIFOs despite its comment; enable them explicitly. */
+    UART_CR = 0;
+    LAB_DSB();
+    UART_IMSC = 0;
+    UART_ICR = 0x7ffu;
+    UART_DMACR = 0;
+    UART_LCRH = (3u << 5) | (1u << 4); /* 8N1, FIFO enabled */
+    LAB_DSB();
+    UART_CR = (1u << 9) | (1u << 8) | 1u; /* RXE, TXE, UARTEN */
+    LAB_DSB();
+    return true;
 }
 
-static const uint32_t histogramUpper[] = {25, 50, 100, 250, 500, 1000, 2000};
-#define HISTOGRAM_BINS 8U /* Seven inclusive upper bounds and overflow. */
+/* Only used before vTaskStartScheduler, for boot diagnostics. */
+static void bootOutput(char *text)
+{
+    for (; *text; ++text) {
+        if (*text == '\n') pl011_uart_putc('\r');
+        pl011_uart_putc(*text);
+    }
+}
 
-typedef struct {
-    uint32_t min, max, avg, p50, p95, p99, maxSrc;
-    unsigned hist[HISTOGRAM_BINS];
-} LatencyStats;
-
-/* Called in TIMER task, never in the ISR or the measured button path.
- * Sort the private copy in-place; percentiles use exact nearest rank.
+/* LOG is the only runtime UART writer. No locks held across I/O, no polling
+ * spin: at most 32 writes per burst; sleep a tick if more data remains.
  */
-static void calculateLatencyStats(LatencySample *samples, unsigned n,
-                                  LatencyStats *s)
+static void uartSend(const char *text)
 {
-    memset(s, 0, sizeof(*s));
-    if (!n) return;
-
-    uint64_t sum = 0;
-    s->min = samples[0].us;
-    s->max = samples[0].us;
-    for (unsigned j = 0; j < n; ++j) {
-        uint32_t us = samples[j].us;
-        sum += us;
-        if (us < s->min) s->min = us;
-        if (us >= s->max) {
-            s->max = us;
-            s->maxSrc = samples[j].irqTaskId; /* latest if tied */
+    while (*text) {
+        unsigned budget = 32;
+        while (*text && budget && !(UART_FR & UART_TXFF)) {
+            UART_DR = (uint8_t)*text++;
+            --budget;
         }
-        unsigned bin = 0;
-        while (bin < HISTOGRAM_BINS - 1 && us > histogramUpper[bin])
-            ++bin;
-        ++s->hist[bin];
+        LAB_DSB();
+        if (*text) vTaskDelay(1);
     }
-    s->avg = (uint32_t)(sum / n); /* integer microseconds */
-
-    /* Shell sort: bounded 256-element scratch buffer, no heap allocation. */
-    for (unsigned gap = n / 2; gap; gap /= 2) {
-        for (unsigned j = gap; j < n; ++j) {
-            LatencySample value = samples[j];
-            unsigned k = j;
-            while (k >= gap && samples[k - gap].us > value.us) {
-                samples[k] = samples[k - gap];
-                k -= gap;
-            }
-            samples[k] = value;
-        }
-    }
-    s->p50 = samples[(50u * n + 99u) / 100u - 1u].us;
-    s->p95 = samples[(95u * n + 99u) / 100u - 1u].us;
-    s->p99 = samples[(99u * n + 99u) / 100u - 1u].us;
 }
 
-/* Limit text to the framebuffer dimensions; pad old values away. */
-static void drawLatencyLine(unsigned row, const char *text)
+static volatile unsigned cpuUsage = UINT32_MAX;
+static bool lit;
+void task3(void *arg)
 {
-    unsigned cols = GetConsole_Width() / BitFontWth;
-    unsigned rows = GetConsole_Height() / BitFontHt;
-    char line[80];
-    if (!cols || row >= rows) return;
-    if (cols > sizeof(line) - 1) cols = sizeof(line) - 1;
-    unsigned j = 0;
-    while (j < cols && text[j]) {
-        line[j] = text[j];
-        ++j;
+    (void)arg;
+    initCpuAccounting();
+    for (;;) {
+        lit = !lit;
+        set_Activity_LED(lit);
+        vTaskDelay(configTICK_RATE_HZ);
+        cpuUsage = readCpuUsage(); /* actual elapsed 1 s window */
     }
-    while (j < cols) line[j++] = ' ';
-    line[j] = '\0';
-    GotoXY(0, row);
-    WriteText(line);
 }
 
-static void showLatencyStats(void)
+/* Sequence numbers are the cumulative completed-sample count, modulo 2^32.
+ * Copy only one sample while IRQs are masked. Never wait for the producer.
+ */
+static bool nextSample(const Button *b, uint32_t *cursor,
+                       LatencySample *sample, uint32_t *lost)
 {
-    static LatencySample scratch[LATENCY_WINDOW]; /* only TIMER uses it */
-    static uint32_t lastShownRuns[2];
-    static bool shown[2];
+    taskENTER_CRITICAL();
+    uint32_t end = b->runs;
+    unsigned count = b->sampleCount;
+    uint32_t pending = end - *cursor;
+    *lost = 0;
+    if (pending > count) {
+        *lost = pending - count;
+        *cursor = end - count;
+        pending = count;
+    }
+    if (!pending) {
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    unsigned index = (b->sampleNext + LATENCY_WINDOW - pending) % LATENCY_WINDOW;
+    sample->us = b->samples[index].us;
+    sample->irqTaskId = b->samples[index].irqTaskId;
+    ++*cursor;
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+static void sendSamples(uint32_t *cursor, unsigned i)
+{
+    const Button *b = &buttons[i];
+    char line[96];
+    for (unsigned j = 0; j < SAMPLE_BUDGET; ++j) {
+        LatencySample sample;
+        uint32_t lost;
+        bool valid = nextSample(b, cursor, &sample, &lost);
+        if (lost) {
+            snprintf(line, sizeof(line), "DROP,%u,%u\r\n", b->pin, (unsigned)lost);
+            uartSend(line);
+        }
+        if (!valid) break;
+        snprintf(line, sizeof(line), "LAT,%u,%u,%u,%u\r\n",
+                 b->pin, (unsigned)*cursor, (unsigned)sample.us,
+                 (unsigned)sample.irqTaskId);
+        uartSend(line);
+    }
+}
+
+static void sendStatus(void)
+{
+    char line[128];
     for (unsigned i = 0; i < 2; ++i) {
         const Button *b = &buttons[i];
-        if (shown[i] && b->runs == lastShownRuns[i]) continue;
-
-        unsigned n;
-        uint32_t generation;
-        if (!snapshotLatency(b, scratch, &n, &generation)) continue;
-        unsigned row = LATENCY_DISPLAY_ROW + 3u * i;
-        char line[128];
-        LatencyStats s;
-        calculateLatencyStats(scratch, n, &s);
-        if (n) {
-            snprintf(line, sizeof(line),
-                     "GPIO%u N=%u min=%u max=%u avg=%u us",
-                     b->pin, n, (unsigned)s.min, (unsigned)s.max, (unsigned)s.avg);
-            drawLatencyLine(row, line);
-            snprintf(line, sizeof(line),
-                     "p50=%u p95=%u p99=%u maxSrc=%u",
-                     (unsigned)s.p50, (unsigned)s.p95, (unsigned)s.p99,
-                     (unsigned)s.maxSrc);
-            drawLatencyLine(row + 1, line);
-        } else {
-            snprintf(line, sizeof(line), "GPIO%u N=0 waiting for button samples", b->pin);
-            drawLatencyLine(row, line);
-            drawLatencyLine(row + 1, "p50=- p95=- p99=- maxSrc=-");
-        }
-        snprintf(line, sizeof(line),
-                 "hist us <=25/50/100/250/500/1k/2k/+ :%3u %3u %3u %3u %3u %3u %3u %3u",
-                 s.hist[0], s.hist[1], s.hist[2], s.hist[3],
-                 s.hist[4], s.hist[5], s.hist[6], s.hist[7]);
-        drawLatencyLine(row + 2, line);
-        lastShownRuns[i] = generation;
-        shown[i] = true;
-    }
-}
-
-static void showButtons(void)
-{
-    for (unsigned i = 0; i < 2; ++i) {
-        Button *b = &buttons[i];
         taskENTER_CRITICAL();
         unsigned raw = b->raw, accepted = b->accepted;
-        unsigned runs = b->runs, latency = b->latency;
-        unsigned lastSrc = b->sampleCount ?
-            (unsigned)b->samples[(b->sampleNext + LATENCY_WINDOW - 1u) % LATENCY_WINDOW].irqTaskId : 0;
+        unsigned runs = b->runs, last = b->latency;
+        unsigned src = b->sampleCount ?
+            b->samples[(b->sampleNext + LATENCY_WINDOW - 1u) % LATENCY_WINDOW].irqTaskId : 0;
         taskEXIT_CRITICAL();
-        char line[128];
-        snprintf(line, sizeof(line),
-                 "GPIO%u L=%u raw=%u ok=%u run=%u last=%u us src=%u",
-                 b->pin, (unsigned)gpio_input(b->pin), raw, accepted, runs, latency, lastSrc);
-        drawLatencyLine(8 + i, line);
+        snprintf(line, sizeof(line), "BUTTON,%u,%u,%u,%u,%u,%u,%u\r\n",
+                 b->pin, (unsigned)gpio_input(b->pin), raw, accepted, runs, last, src);
+        uartSend(line);
+    }
+    snprintf(line, sizeof(line), "STATUS,%u,%u,%u,%u\r\n",
+             (unsigned)xTaskGetTickCount(), cpuUsage, harePercent, turtlePercent);
+    uartSend(line);
+}
+
+/* Expensive kernel task/stack scan is explicitly requested, not periodic. */
+static void sendTaskList(void)
+{
+    char buf[512];
+    uartSend("TASKS_BEGIN\r\n[Task]\t[State]\t[Prio]\t[Stack]\t[Num]\r\n");
+    vTaskList(buf);
+    uartSend(buf);
+    uartSend("\r\nTASKS_END\r\n");
+}
+
+/* Boot trace remains in RAM; dump only on request, never live stream switches. */
+static void sendBootTrace(void)
+{
+    char line[96];
+    unsigned n = trace_count;
+    if (n > TRACE_CAPACITY) n = TRACE_CAPACITY;
+    snprintf(line, sizeof(line), "TRACE_BEGIN,%u\r\n", n);
+    uartSend(line);
+    if (n) {
+        uint32_t base = trace_buffer[0].timestamp_us;
+        for (unsigned j = 0; j < n; ++j) {
+            snprintf(line, sizeof(line), "TRACE,%u,%u\r\n",
+                     (unsigned)(trace_buffer[j].timestamp_us - base),
+                     (unsigned)trace_buffer[j].task_id);
+            uartSend(line);
+        }
+    }
+    uartSend("TRACE_END\r\n");
+}
+
+static void replayWindow(uint32_t cursor[2])
+{
+    taskENTER_CRITICAL();
+    for (unsigned i = 0; i < 2; ++i)
+        cursor[i] = buttons[i].runs - buttons[i].sampleCount;
+    taskEXIT_CRITICAL();
+    uartSend("REPLAY\r\n");
+}
+
+static void loggerTask(void *arg)
+{
+    (void)arg;
+    uint32_t cursor[2] = {0, 0};
+    bool streaming = true;
+    TickType_t lastStatus = xTaskGetTickCount() - STATUS_PERIOD_TICKS;
+    uartSend("READY,1,256\r\n");
+    for (;;) {
+        /* RX is also polled; commands are optional and bounded per pass. */
+        for (unsigned j = 0; j < 16 && !(UART_FR & UART_RXFE); ++j) {
+            uint32_t data = UART_DR;
+            if (data & 0xf00u) continue; /* framing/parity/break/overrun */
+            switch ((uint8_t)data) {
+                case 't': sendTaskList(); break;
+                case 'b': sendBootTrace(); break;
+                case 's': sendStatus(); break;
+                case 'r': replayWindow(cursor); break;
+                case 'p':
+                    streaming = !streaming;
+                    uartSend(streaming ? "STREAM,ON\r\n" : "STREAM,OFF\r\n");
+                    break;
+                case '?':
+                    uartSend("HELP t=tasks b=boot-trace s=status r=replay p=pause/resume\r\n");
+                    break;
+                default: break;
+            }
+        }
+        if (streaming) {
+            sendSamples(&cursor[0], 0);
+            sendSamples(&cursor[1], 1);
+            TickType_t now = xTaskGetTickCount();
+            if ((TickType_t)(now - lastStatus) >= STATUS_PERIOD_TICKS) {
+                lastStatus = now;
+                sendStatus();
+            }
+        }
+        vTaskDelay(LOG_PERIOD_TICKS ? LOG_PERIOD_TICKS : 1);
     }
 }
 
-static bool lit = false;
-void task3(void *pvParameters)
+void main(void)
 {
-	/* As per most tasks, this task is implemented in an infinite loop. */
-	for (;; )
-	{
-		/* Print out the name of this task AND the number of times ulIdleCycleCount has been incremented. */
-		if (xSemaphoreTake(barSemaphore, 40) == pdTRUE)
-		{
-			showButtons();
-			showLatencyStats();
-			GotoXY(0, 14);
-			printf("Cpu usage: %u%%    FreeRTOS: %s\n", xLoadPercentCPU(), tskKERNEL_VERSION_NUMBER);
-			xSemaphoreGive(barSemaphore);
-		}
-		if (lit) lit = false; else lit = true;							// Flip lit flag
-		set_Activity_LED(lit);											// Turn LED on/off as per new flag
-		vTaskDelay(configTICK_RATE_HZ);
-	}
+    /* No framebuffer allocation, console init, font renderer or graphics I/O. */
+    bool speedOK = ARM_setmaxspeed(NULL);
+    if (!uartInit()) {
+        /* Could not configure serial; signal failure with the activity LED. */
+        for (;;) {
+            set_Activity_LED(true); timer_wait(100000);
+            set_Activity_LED(false); timer_wait(100000);
+        }
+    }
+    Init_EmbStdio(bootOutput);
+    displaySmartStart(printf);
+    printf("ARM max speed request: %s\n", speedOK ? "OK" : "FAILED");
+    printf("FreeRTOS %s, tick %u Hz, PL011 115200 8N1\n",
+           tskKERNEL_VERSION_NUMBER, (unsigned)configTICK_RATE_HZ);
+    printf("CPU load: scheduled non-IDLE time (core 0)\n");
+    printf("HARE/TURTLE work us: %u/%u\n", (unsigned)LAB_HARE_WORK_US,
+           (unsigned)LAB_TURTLE_WORK_US);
+    printf("BOOT,1,256,115200\n");
+
+    if (xTaskCreate(task1, "HARE  ", 2048, NULL, 4, NULL) != pdPASS ||
+        xTaskCreate(task2, "TURTLE", 2048, NULL, 4, NULL) != pdPASS ||
+        xTaskCreate(task3, "TIMER ", 2048, NULL, 3, NULL) != pdPASS ||
+        xTaskCreate(loggerTask, "LOG", 2048, NULL, 0, NULL) != pdPASS ||
+        xTaskCreate(buttonTask, "BTN_H", 1024, &buttons[0], 5, &buttons[0].handle) != pdPASS ||
+        xTaskCreate(buttonTask, "BTN_L", 1024, &buttons[1], 1, &buttons[1].handle) != pdPASS) {
+        printf("Task creation failed\n");
+        for (;;) {}
+    }
+    vTaskStartScheduler();
+    for (;;) {}
 }
-
-void task4 (void *pParam) {
-	char buf[512];
-	while (1) 
-	{
-		if (xSemaphoreTake(barSemaphore, 40) == pdTRUE)
-		{
-			GotoXY(0, 15);
-			printf("[Task]       [State]  [Prio]  [Stack] [Num]\n");
-			vTaskList(&buf[0]);
-			printf("%s", buf);
-			printf("\n");
-
-			TraceDump();
-			/* We have finished accessing the shared resource.  Release the
-			semaphore. */
-			xSemaphoreGive(barSemaphore);
-		}
-		vTaskDelay(10000);
-	}
-}
-
-
-void main (void)
-{
-	Init_EmbStdio(WriteText);										// Initialize embedded stdio
-	PiConsole_Init(0, 0, 0, printf);								// Auto resolution console, message to screen
-	displaySmartStart(printf);										// Display smart start details
-	ARM_setmaxspeed(printf);										// ARM CPU to max speed
-	printf("Task tick rate: %u\n", configTICK_RATE_HZ);
-	/* Attempt to create a semaphore. */
-	vSemaphoreCreateBinary(barSemaphore);
-
-	if (barSemaphore != NULL)
-	{
-		/* The semaphore can now be used. Its handle is stored in the
-		xSemahore variable.  Calling xSemaphoreTake() on the semaphore here
-		will fail until the semaphore has first been given. */
-		xSemaphoreGive(barSemaphore);
-	}
-
-	xTaskCreate(task1, "HARE  ", 2048, NULL, 4, NULL);
-	xTaskCreate(task2, "TURTLE", 2048, NULL, 4, NULL);
-	xTaskCreate(task3, "TIMER ", 2048, NULL, 3, NULL);
-	xTaskCreate(task4, "DETAIL", 2048, NULL, 2, NULL);
-
-	if (xTaskCreate(buttonTask, "BTN_H", 1024, &buttons[0], 5, &buttons[0].handle) != pdPASS ||
-	    xTaskCreate(buttonTask, "BTN_L", 1024, &buttons[1], 1, &buttons[1].handle) != pdPASS) {
-		printf("Button task creation failed\n");
-		for (;;) {}
-	}
-	vTaskStartScheduler();
-	/*
-	 *	We should never get here, but just in case something goes wrong,
-	 *	we'll place the CPU into a safe loop.
-	 */
-	while (1) {
-	}
-}
-
-
