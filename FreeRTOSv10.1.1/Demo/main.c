@@ -8,6 +8,8 @@
 #include "semphr.h"
 
 #define TRACE_CAPACITY 128U
+#define LATENCY_DISPLAY_ROW 24U
+#define TRACE_DISPLAY_ROW 31U
 
 #define SYSTEM_TIMER_CLO \
     (*(volatile uint32_t *)0x3F003004U)
@@ -20,9 +22,14 @@ typedef struct {
 static TraceEvent trace_buffer[TRACE_CAPACITY];
 
 static volatile unsigned int trace_count = 0;
+/* Keep tracking even when the original 128-event boot trace is full.
+ * This is the same uxTCBNumber as the task list [Num] column.
+ */
+static volatile uint32_t currentTraceTaskId = 0; /* zero = not yet known */
 
 void vSchedTraceIn(unsigned int task_id)
 {
+    currentTraceTaskId = task_id;
     unsigned int index = trace_count;
 
     /* Stop recording when the buffer is full. */
@@ -52,13 +59,19 @@ static void TraceDump(void)
 
     __asm__ volatile("" ::: "memory");
 
-    GotoXY(0, 24);
+    /* Keep the old boot trace, using only rows below the latency panel. */
+    unsigned rows = GetConsole_Height() / BitFontHt;
+    if (rows <= TRACE_DISPLAY_ROW) {
+        dumped = 1;
+        return;
+    }
+    GotoXY(0, TRACE_DISPLAY_ROW);
 
     printf("Scheduler Trace: %u events\n", trace_count);
 
     uint32_t base = trace_buffer[0].timestamp_us;
 
-    for (unsigned int i = 1; i < 17; i++) {
+    for (unsigned int i = 1; i < 17 && TRACE_DISPLAY_ROW + i < rows; i++) {
 
         uint32_t elapsed =
             trace_buffer[i].timestamp_us - base;
@@ -155,14 +168,24 @@ void task2(void *pParam) {
 #define LAB_REG(offset) (*(volatile uint32_t *)(uintptr_t)(RPi_IO_Base_Addr + (offset)))
 #define BUTTON_MASK ((1u << 17) | (1u << 27))
 #define BUTTON_RELEASE_US 25000u
+#define LATENCY_WINDOW 256U
 #define GPIO0_IRQ (1u << (49 - 32))
 #define LAB_DSB() __asm__ volatile("dsb sy" ::: "memory")
+
+typedef struct {
+    uint32_t us;
+    uint32_t irqTaskId;
+} LatencySample;
 
 typedef struct {
     TaskHandle_t handle;
     unsigned pin;
     volatile uint32_t raw, accepted, runs, stamp, latency;
     volatile uint32_t outstanding;
+    volatile uint32_t pendingIrqTask;
+    /* Fixed rolling window, one writer (the corresponding button task). */
+    volatile LatencySample samples[LATENCY_WINDOW];
+    volatile unsigned sampleNext, sampleCount;
     /* IRQ-side state: require a stable release before accepting a new press. */
     bool pressArmed;
     bool trackingRelease;
@@ -214,6 +237,8 @@ BaseType_t labButtonIRQ(void)
 
     uint32_t now = SYSTEM_TIMER_CLO;
     uint32_t levels = LAB_REG(0x200034); /* GPLEV0: high = released */
+    /* labDispatchIRQ has not yet called vTaskSwitchContext(). */
+    uint32_t interruptedTask = bits ? currentTraceTaskId : 0;
 
     for (unsigned i = 0; i < 2; ++i) {
         Button *b = &buttons[i];
@@ -228,6 +253,7 @@ BaseType_t labButtonIRQ(void)
             if (b->pressArmed && !b->outstanding) {
                 b->pressArmed = false;
                 b->stamp = now;
+                b->pendingIrqTask = interruptedTask;
                 ++b->accepted;
                 b->outstanding = 1;
                 vTaskNotifyGiveFromISR(b->handle, &wake);
@@ -251,6 +277,23 @@ BaseType_t labButtonIRQ(void)
     return wake;
 }
 
+/* Take the end timestamp before recording anything in the button task.
+ * A short critical section publishes the completed sample atomically.
+ */
+static void recordLatency(Button *b, uint32_t latency)
+{
+    taskENTER_CRITICAL();
+    unsigned next = b->sampleNext;
+    b->samples[next].us = latency;
+    b->samples[next].irqTaskId = b->pendingIrqTask;
+    b->sampleNext = (next + 1u) % LATENCY_WINDOW;
+    if (b->sampleCount < LATENCY_WINDOW) ++b->sampleCount;
+    b->latency = latency;
+    ++b->runs; /* generation of the ring buffer */
+    b->outstanding = 0;
+    taskEXIT_CRITICAL();
+}
+
 static void buttonTask(void *arg)
 {
     Button *b = arg;
@@ -258,10 +301,154 @@ static void buttonTask(void *arg)
     if (b == &buttons[1]) armButtons();
     for (;;) {
         if (ulTaskNotifyTake(pdTRUE, portMAX_DELAY)) {
-            b->latency = SYSTEM_TIMER_CLO - b->stamp;
-            ++b->runs;
-            b->outstanding = 0;
+            uint32_t elapsed = SYSTEM_TIMER_CLO - b->stamp;
+            recordLatency(b, elapsed);
         }
+    }
+}
+
+/* Copy a consistent window without masking IRQs for the whole buffer.
+ * Only TIMER reads; each button has its own single writer. A changed
+ * generation means that a writer preempted the copy, so retry or skip.
+ */
+static bool snapshotLatency(const Button *b, LatencySample *out,
+                            unsigned *count, uint32_t *generation)
+{
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        taskENTER_CRITICAL();
+        uint32_t before = b->runs;
+        unsigned n = b->sampleCount;
+        unsigned next = b->sampleNext;
+        taskEXIT_CRITICAL();
+
+        unsigned oldest = (next + LATENCY_WINDOW - n) % LATENCY_WINDOW;
+        for (unsigned j = 0; j < n; ++j) {
+            unsigned k = (oldest + j) % LATENCY_WINDOW;
+            out[j].us = b->samples[k].us;
+            out[j].irqTaskId = b->samples[k].irqTaskId;
+        }
+
+        taskENTER_CRITICAL();
+        bool consistent = (before == b->runs);
+        taskEXIT_CRITICAL();
+        if (consistent) {
+            *count = n;
+            *generation = before;
+            return true;
+        }
+    }
+    return false;
+}
+
+static const uint32_t histogramUpper[] = {25, 50, 100, 250, 500, 1000, 2000};
+#define HISTOGRAM_BINS 8U /* Seven inclusive upper bounds and overflow. */
+
+typedef struct {
+    uint32_t min, max, avg, p50, p95, p99, maxSrc;
+    unsigned hist[HISTOGRAM_BINS];
+} LatencyStats;
+
+/* Called in TIMER task, never in the ISR or the measured button path.
+ * Sort the private copy in-place; percentiles use exact nearest rank.
+ */
+static void calculateLatencyStats(LatencySample *samples, unsigned n,
+                                  LatencyStats *s)
+{
+    memset(s, 0, sizeof(*s));
+    if (!n) return;
+
+    uint64_t sum = 0;
+    s->min = samples[0].us;
+    s->max = samples[0].us;
+    for (unsigned j = 0; j < n; ++j) {
+        uint32_t us = samples[j].us;
+        sum += us;
+        if (us < s->min) s->min = us;
+        if (us >= s->max) {
+            s->max = us;
+            s->maxSrc = samples[j].irqTaskId; /* latest if tied */
+        }
+        unsigned bin = 0;
+        while (bin < HISTOGRAM_BINS - 1 && us > histogramUpper[bin])
+            ++bin;
+        ++s->hist[bin];
+    }
+    s->avg = (uint32_t)(sum / n); /* integer microseconds */
+
+    /* Shell sort: bounded 256-element scratch buffer, no heap allocation. */
+    for (unsigned gap = n / 2; gap; gap /= 2) {
+        for (unsigned j = gap; j < n; ++j) {
+            LatencySample value = samples[j];
+            unsigned k = j;
+            while (k >= gap && samples[k - gap].us > value.us) {
+                samples[k] = samples[k - gap];
+                k -= gap;
+            }
+            samples[k] = value;
+        }
+    }
+    s->p50 = samples[(50u * n + 99u) / 100u - 1u].us;
+    s->p95 = samples[(95u * n + 99u) / 100u - 1u].us;
+    s->p99 = samples[(99u * n + 99u) / 100u - 1u].us;
+}
+
+/* Limit text to the framebuffer dimensions; pad old values away. */
+static void drawLatencyLine(unsigned row, const char *text)
+{
+    unsigned cols = GetConsole_Width() / BitFontWth;
+    unsigned rows = GetConsole_Height() / BitFontHt;
+    char line[80];
+    if (!cols || row >= rows) return;
+    if (cols > sizeof(line) - 1) cols = sizeof(line) - 1;
+    unsigned j = 0;
+    while (j < cols && text[j]) {
+        line[j] = text[j];
+        ++j;
+    }
+    while (j < cols) line[j++] = ' ';
+    line[j] = '\0';
+    GotoXY(0, row);
+    WriteText(line);
+}
+
+static void showLatencyStats(void)
+{
+    static LatencySample scratch[LATENCY_WINDOW]; /* only TIMER uses it */
+    static uint32_t lastShownRuns[2];
+    static bool shown[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        const Button *b = &buttons[i];
+        if (shown[i] && b->runs == lastShownRuns[i]) continue;
+
+        unsigned n;
+        uint32_t generation;
+        if (!snapshotLatency(b, scratch, &n, &generation)) continue;
+        unsigned row = LATENCY_DISPLAY_ROW + 3u * i;
+        char line[128];
+        LatencyStats s;
+        calculateLatencyStats(scratch, n, &s);
+        if (n) {
+            snprintf(line, sizeof(line),
+                     "GPIO%u N=%u min=%u max=%u avg=%u us",
+                     b->pin, n, (unsigned)s.min, (unsigned)s.max, (unsigned)s.avg);
+            drawLatencyLine(row, line);
+            snprintf(line, sizeof(line),
+                     "p50=%u p95=%u p99=%u maxSrc=%u",
+                     (unsigned)s.p50, (unsigned)s.p95, (unsigned)s.p99,
+                     (unsigned)s.maxSrc);
+            drawLatencyLine(row + 1, line);
+        } else {
+            snprintf(line, sizeof(line), "GPIO%u N=0 waiting for button samples", b->pin);
+            drawLatencyLine(row, line);
+            drawLatencyLine(row + 1, "p50=- p95=- p99=- maxSrc=-");
+        }
+        snprintf(line, sizeof(line),
+                 "hist us <=25/50/100/250/500/1k/2k/+ :%3u %3u %3u %3u %3u %3u %3u %3u",
+                 s.hist[0], s.hist[1], s.hist[2], s.hist[3],
+                 s.hist[4], s.hist[5], s.hist[6], s.hist[7]);
+        drawLatencyLine(row + 2, line);
+        lastShownRuns[i] = generation;
+        shown[i] = true;
     }
 }
 
@@ -272,10 +459,14 @@ static void showButtons(void)
         taskENTER_CRITICAL();
         unsigned raw = b->raw, accepted = b->accepted;
         unsigned runs = b->runs, latency = b->latency;
+        unsigned lastSrc = b->sampleCount ?
+            (unsigned)b->samples[(b->sampleNext + LATENCY_WINDOW - 1u) % LATENCY_WINDOW].irqTaskId : 0;
         taskEXIT_CRITICAL();
-        GotoXY(0, 8 + i);
-        printf("GPIO%u L=%u raw=%u ok=%u run=%u last=%u us          ",
-               b->pin, (unsigned)gpio_input(b->pin), raw, accepted, runs, latency);
+        char line[128];
+        snprintf(line, sizeof(line),
+                 "GPIO%u L=%u raw=%u ok=%u run=%u last=%u us src=%u",
+                 b->pin, (unsigned)gpio_input(b->pin), raw, accepted, runs, latency, lastSrc);
+        drawLatencyLine(8 + i, line);
     }
 }
 
@@ -289,6 +480,7 @@ void task3(void *pvParameters)
 		if (xSemaphoreTake(barSemaphore, 40) == pdTRUE)
 		{
 			showButtons();
+			showLatencyStats();
 			GotoXY(0, 14);
 			printf("Cpu usage: %u%%    FreeRTOS: %s\n", xLoadPercentCPU(), tskKERNEL_VERSION_NUMBER);
 			xSemaphoreGive(barSemaphore);
